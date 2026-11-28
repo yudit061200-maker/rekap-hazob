@@ -25,33 +25,33 @@ interface SessionEntry {
   };
 }
 
-interface ExportEmailPayload {
+interface ExportHocPayload {
   receivedAt: string;
-  category: string;
-  senderName: string;
-  senderEmail: string;
-  senderDomain: string;
-  recipients: string;
+  observationDate: string;
+  senderCategory: string;
+  reporterName: string;
+  reporterEmail: string;
   subject: string;
-  summary: string;
-  bodyText: string;
+  location: string;
+  hazardType: string;
+  riskLevel: 'Tinggi' | 'Sedang' | 'Rendah';
+  hazardDescription: string;
+  correctiveAction: string;
+  pic: string;
+  status: 'Open' | 'In Progress' | 'Closed';
   hasAttachments: boolean;
   attachmentNames: string[];
-  isRead: boolean;
-  importance: string;
-  folder: string;
-  notes: string;
+  rawEmailBody: string;
 }
 
-interface ExportExcelRequest {
-  emails: ExportEmailPayload[];
+interface ExportHocRequest {
+  records: ExportHocPayload[];
   options: {
     fileName?: string;
     includeSummarySheet?: boolean;
-    splitSheetByCategory?: boolean;
-    includeNotesColumn?: boolean;
-    includeFullBodyColumn?: boolean;
-    sortBy?: 'category_then_date' | 'date_desc' | 'date_asc' | 'sender_asc';
+    splitSheetBySenderCategory?: boolean;
+    includeRawBodyColumn?: boolean;
+    sortBy?: 'sender_category_then_date' | 'date_desc' | 'date_asc' | 'risk_desc';
   };
 }
 
@@ -63,8 +63,13 @@ const ALLOWED_FOLDERS: Record<string, string> = {
   inbox: 'inbox',
   sentitems: 'sentitems',
   archive: 'archive',
-  drafts: 'drafts',
   all: 'all',
+};
+
+const RISK_ORDER: Record<string, number> = {
+  Tinggi: 3,
+  Sedang: 2,
+  Rendah: 1,
 };
 
 function getAppBaseUrl(): string {
@@ -196,11 +201,12 @@ async function refreshSessionTokenIfNeeded(sessionId: string): Promise<SessionEn
 }
 
 function makeUniqueSheetName(rawName: string, usedNames: Set<string>): string {
-  const cleaned = (rawName || 'Kategori')
-    .replace(/[\\/*?:[\]]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 31) || 'Kategori';
+  const cleaned =
+    (rawName || 'Kategori')
+      .replace(/[\\/*?:[\]]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 31) || 'Kategori';
 
   if (!usedNames.has(cleaned.toLowerCase())) {
     usedNames.add(cleaned.toLowerCase());
@@ -237,32 +243,30 @@ function formatDateForExcel(iso: string): { dateStr: string; timeStr: string } {
   };
 }
 
-function populateEmailSheet(
+function populateHocSheet(
   sheet: ExcelJS.Worksheet,
-  rows: ExportEmailPayload[],
-  includeNotes: boolean,
-  includeFullBody: boolean
+  rows: ExportHocPayload[],
+  includeRawBody: boolean
 ): void {
   const columns: Partial<ExcelJS.Column>[] = [
     { header: 'No', key: 'no', width: 6 },
-    { header: 'Tanggal Masuk', key: 'date', width: 15 },
-    { header: 'Jam', key: 'time', width: 9 },
-    { header: 'Kategori Pengirim', key: 'category', width: 24 },
-    { header: 'Nama Pengirim', key: 'senderName', width: 24 },
-    { header: 'Email Pengirim', key: 'senderEmail', width: 30 },
-    { header: 'Subjek Email', key: 'subject', width: 38 },
-    { header: 'Ringkasan Isi Otomatis', key: 'summary', width: 52 },
-    { header: 'Lampiran', key: 'attachments', width: 20 },
-    { header: 'Status Baca', key: 'status', width: 15 },
-    { header: 'Prioritas', key: 'importance', width: 12 },
-    { header: 'Folder', key: 'folder', width: 16 },
+    { header: 'Tanggal Masuk', key: 'date', width: 14 },
+    { header: 'Jam', key: 'time', width: 8 },
+    { header: 'Kategori Pengirim / Dept', key: 'senderCategory', width: 24 },
+    { header: 'Nama Pelapor', key: 'reporterName', width: 22 },
+    { header: 'Email Pelapor', key: 'reporterEmail', width: 26 },
+    { header: 'Lokasi Temuan', key: 'location', width: 22 },
+    { header: 'Jenis Bahaya', key: 'hazardType', width: 24 },
+    { header: 'Tingkat Risiko', key: 'riskLevel', width: 14 },
+    { header: 'Deskripsi Temuan Bahaya', key: 'hazardDescription', width: 46 },
+    { header: 'Tindakan Perbaikan', key: 'correctiveAction', width: 38 },
+    { header: 'PIC', key: 'pic', width: 18 },
+    { header: 'Status', key: 'status', width: 14 },
+    { header: 'Lampiran', key: 'attachments', width: 18 },
   ];
 
-  if (includeNotes) {
-    columns.push({ header: 'Catatan Tindak Lanjut', key: 'notes', width: 28 });
-  }
-  if (includeFullBody) {
-    columns.push({ header: 'Isi Lengkap (Teks)', key: 'bodyText', width: 64 });
+  if (includeRawBody) {
+    columns.push({ header: 'Isi Email Asli', key: 'rawEmailBody', width: 58 });
   }
 
   sheet.columns = columns;
@@ -273,7 +277,7 @@ function populateEmailSheet(
   };
 
   const headerRow = sheet.getRow(1);
-  headerRow.height = 26;
+  headerRow.height = 28;
   headerRow.eachCell((cell) => {
     cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
     cell.fill = {
@@ -292,41 +296,50 @@ function populateEmailSheet(
     const attachmentLabel = item.hasAttachments
       ? item.attachmentNames?.length
         ? item.attachmentNames.join(', ')
-        : 'Ada Lampiran'
+        : 'Ada Foto/Lampiran'
       : '-';
 
     const rowData: Record<string, string | number> = {
       no: index + 1,
       date: dateStr,
       time: timeStr,
-      category: sanitizeExcelCell(item.category),
-      senderName: sanitizeExcelCell(item.senderName),
-      senderEmail: sanitizeExcelCell(item.senderEmail),
-      subject: sanitizeExcelCell(item.subject),
-      summary: sanitizeExcelCell(item.summary),
+      senderCategory: sanitizeExcelCell(item.senderCategory),
+      reporterName: sanitizeExcelCell(item.reporterName),
+      reporterEmail: sanitizeExcelCell(item.reporterEmail),
+      location: sanitizeExcelCell(item.location),
+      hazardType: sanitizeExcelCell(item.hazardType),
+      riskLevel: sanitizeExcelCell(item.riskLevel),
+      hazardDescription: sanitizeExcelCell(item.hazardDescription),
+      correctiveAction: sanitizeExcelCell(item.correctiveAction),
+      pic: sanitizeExcelCell(item.pic),
+      status: sanitizeExcelCell(item.status),
       attachments: sanitizeExcelCell(attachmentLabel),
-      status: item.isRead ? 'Sudah Dibaca' : 'Belum Dibaca',
-      importance:
-        item.importance === 'high'
-          ? 'Tinggi'
-          : item.importance === 'low'
-            ? 'Rendah'
-            : 'Normal',
-      folder: sanitizeExcelCell(item.folder || 'Inbox'),
     };
 
-    if (includeNotes) {
-      rowData.notes = sanitizeExcelCell(item.notes || '');
-    }
-    if (includeFullBody) {
-      rowData.bodyText = sanitizeExcelCell((item.bodyText || '').slice(0, 10000));
+    if (includeRawBody) {
+      rowData.rawEmailBody = sanitizeExcelCell((item.rawEmailBody || '').slice(0, 8000));
     }
 
     const row = sheet.addRow(rowData);
-    row.height = 34;
+    row.height = 36;
     const isEven = index % 2 === 1;
+
     row.eachCell((cell, colNumber) => {
-      cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF0F172A' } };
+      let textColor = 'FF0F172A';
+      let isBold = false;
+      if (colNumber === 9) {
+        isBold = true;
+        if (item.riskLevel === 'Tinggi') textColor = 'FFB91C1C';
+        else if (item.riskLevel === 'Sedang') textColor = 'FFB45309';
+        else textColor = 'FF15803D';
+      } else if (colNumber === 13) {
+        isBold = true;
+        if (item.status === 'Closed') textColor = 'FF15803D';
+        else if (item.status === 'In Progress') textColor = 'FF0369A1';
+        else textColor = 'FFB91C1C';
+      }
+
+      cell.font = { name: 'Calibri', size: 10, bold: isBold, color: { argb: textColor } };
       cell.alignment = {
         vertical: 'top',
         horizontal: colNumber === 1 ? 'right' : 'left',
@@ -351,7 +364,6 @@ async function startServer(): Promise<void> {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '15mb' }));
 
-  // 1. Microsoft OAuth configuration status
   app.get('/api/auth/microsoft/config', (_req, res) => {
     res.json({
       configured: Boolean(process.env.MICROSOFT_CLIENT_ID),
@@ -360,7 +372,6 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // 2. Construct Microsoft OAuth authorization URL (popup opens Microsoft directly)
   app.get('/api/auth/microsoft/url', (_req, res) => {
     const clientId = (process.env.MICROSOFT_CLIENT_ID || '').trim();
     if (!clientId) {
@@ -399,8 +410,10 @@ async function startServer(): Promise<void> {
     res.json({ url: authUrl });
   });
 
-  // 3. Microsoft OAuth Callback (handles both with and without trailing slash)
-  const handleMicrosoftCallback = async (req: express.Request, res: express.Response): Promise<void> => {
+  const handleMicrosoftCallback = async (
+    req: express.Request,
+    res: express.Response
+  ): Promise<void> => {
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const state = typeof req.query.state === 'string' ? req.query.state : '';
     const oauthError = typeof req.query.error === 'string' ? req.query.error : '';
@@ -453,7 +466,7 @@ async function startServer(): Promise<void> {
 
     if (!storedState || Date.now() - storedState.createdAt > STATE_TTL_MS) {
       sendPopupResult(
-        { type: 'OAUTH_AUTH_ERROR', error: 'Sesi otorisasi kadaluarsa. Silakan coba hubungkan ulang.' },
+        { type: 'OAUTH_AUTH_ERROR', error: 'Sesi otorisasi berakhir. Silakan ulangi koneksi.' },
         'Sesi otorisasi telah berakhir. Silakan ulangi dari aplikasi.'
       );
       return;
@@ -507,9 +520,12 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const meRes = await fetch('https://graph.microsoft.com/v1.0/me?$select=displayName,mail,userPrincipalName', {
-        headers: { Authorization: `Bearer ${tokenData.access_token}` },
-      });
+      const meRes = await fetch(
+        'https://graph.microsoft.com/v1.0/me?$select=displayName,mail,userPrincipalName',
+        {
+          headers: { Authorization: `Bearer ${tokenData.access_token}` },
+        }
+      );
 
       let displayName = 'Pengguna Outlook';
       let email = '';
@@ -551,7 +567,6 @@ async function startServer(): Promise<void> {
     void handleMicrosoftCallback(req, res);
   });
 
-  // 4. Authenticated user info
   app.get('/api/outlook/me', async (req, res) => {
     const token = getBearerToken(req);
     if (!token) {
@@ -566,16 +581,13 @@ async function startServer(): Promise<void> {
     res.json({ user: session.user });
   });
 
-  // 5. Logout session
   app.post('/api/auth/microsoft/logout', (req, res) => {
     const token = getBearerToken(req);
-    if (token) {
-      sessions.delete(token);
-    }
+    if (token) sessions.delete(token);
     res.json({ ok: true });
   });
 
-  // 6. Fetch Outlook emails via Microsoft Graph API
+  // Fetch Outlook messages via Microsoft Graph API
   app.get('/api/outlook/messages', async (req, res) => {
     const token = getBearerToken(req);
     if (!token) {
@@ -592,8 +604,8 @@ async function startServer(): Promise<void> {
     const rawFolder = typeof req.query.folder === 'string' ? req.query.folder.toLowerCase() : 'inbox';
     const folder = ALLOWED_FOLDERS[rawFolder] || 'inbox';
 
-    const rawTop = Number(req.query.top ?? 100);
-    const limit = Number.isFinite(rawTop) ? Math.min(Math.max(Math.floor(rawTop), 10), 250) : 100;
+    const rawTop = Number(req.query.top ?? 150);
+    const limit = Number.isFinite(rawTop) ? Math.min(Math.max(Math.floor(rawTop), 10), 250) : 150;
 
     const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : '';
     const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : '';
@@ -612,8 +624,7 @@ async function startServer(): Promise<void> {
         : `https://graph.microsoft.com/v1.0/me/mailFolders/${folder}/messages`;
 
     const params = new URLSearchParams({
-      $select:
-        'id,subject,from,toRecipients,receivedDateTime,bodyPreview,body,hasAttachments,isRead,importance,parentFolderId',
+      $select: 'id,subject,from,receivedDateTime,bodyPreview,body,hasAttachments',
       $orderby: 'receivedDateTime desc',
       $top: String(Math.min(limit, 100)),
     });
@@ -626,7 +637,6 @@ async function startServer(): Promise<void> {
       let nextUrl: string | null = `${baseGraphPath}?${params.toString()}`;
 
       while (nextUrl && collected.length < limit) {
-        // Strict host check to prevent SSRF if nextLink is malformed
         const parsedNext = new URL(nextUrl);
         if (parsedNext.hostname !== 'graph.microsoft.com' || parsedNext.protocol !== 'https:') {
           break;
@@ -660,46 +670,23 @@ async function startServer(): Promise<void> {
         nextUrl = data['@odata.nextLink'] || null;
       }
 
-      const folderLabelMap: Record<string, string> = {
-        inbox: 'Inbox',
-        sentitems: 'Terkirim',
-        archive: 'Arsip',
-        drafts: 'Draf',
-        all: 'Semua Folder',
-      };
-
       const normalized = collected.slice(0, limit).map((msg) => {
         const fromObj = (msg.from as { emailAddress?: { name?: string; address?: string } } | undefined)
           ?.emailAddress;
-        const toList = Array.isArray(msg.toRecipients)
-          ? (msg.toRecipients as Array<{ emailAddress?: { address?: string } }>)
-              .map((r) => r.emailAddress?.address || '')
-              .filter(Boolean)
-              .join(', ')
-          : '';
         const bodyObj = msg.body as { contentType?: string; content?: string } | undefined;
         const rawBody =
           bodyObj?.contentType?.toLowerCase() === 'html'
             ? stripHtmlToPlainText(bodyObj.content || '')
             : (bodyObj?.content || '');
 
-        const importanceRaw = String(msg.importance || 'normal').toLowerCase();
-        const importance: 'high' | 'normal' | 'low' =
-          importanceRaw === 'high' ? 'high' : importanceRaw === 'low' ? 'low' : 'normal';
-
         return {
           id: String(msg.id || crypto.randomUUID()),
           receivedAt: String(msg.receivedDateTime || new Date().toISOString()),
-          senderName: fromObj?.name || fromObj?.address || 'Pengirim Tidak Diketahui',
+          senderName: fromObj?.name || fromObj?.address || 'Pelapor',
           senderEmail: fromObj?.address || '',
-          recipients: toList,
           subject: String(msg.subject || '(Tanpa Subjek)'),
-          bodyPreview: String(msg.bodyPreview || ''),
           bodyText: rawBody || String(msg.bodyPreview || ''),
           hasAttachments: Boolean(msg.hasAttachments),
-          isRead: Boolean(msg.isRead),
-          importance,
-          folder: folderLabelMap[folder] || 'Inbox',
         };
       });
 
@@ -709,71 +696,74 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // 7. Generate real styled multi-sheet Excel (.xlsx) workbook via ExcelJS
+  // Export official HSE Hazard Observation Card Excel (.xlsx) workbook
   app.post('/api/export/excel', async (req, res) => {
-    const payload = req.body as ExportExcelRequest | undefined;
-    if (!payload || !Array.isArray(payload.emails) || payload.emails.length === 0) {
-      res.status(400).json({ error: 'Tidak ada data email untuk diekspor ke Excel.' });
+    const payload = req.body as ExportHocRequest | undefined;
+    if (!payload || !Array.isArray(payload.records) || payload.records.length === 0) {
+      res.status(400).json({ error: 'Tidak ada data Hazard Observation Card untuk diekspor.' });
       return;
     }
 
-    if (payload.emails.length > 5000) {
-      res.status(400).json({ error: 'Maksimal 5.000 baris email per ekspor.' });
+    if (payload.records.length > 5000) {
+      res.status(400).json({ error: 'Maksimal 5.000 baris HOC per ekspor.' });
       return;
     }
 
     const opts = payload.options || {};
     const includeSummarySheet = opts.includeSummarySheet !== false;
-    const splitSheetByCategory = Boolean(opts.splitSheetByCategory);
-    const includeNotesColumn = opts.includeNotesColumn !== false;
-    const includeFullBodyColumn = Boolean(opts.includeFullBodyColumn);
-    const sortBy = opts.sortBy || 'category_then_date';
+    const splitSheetBySenderCategory = Boolean(opts.splitSheetBySenderCategory);
+    const includeRawBodyColumn = Boolean(opts.includeRawBodyColumn);
+    const sortBy = opts.sortBy || 'sender_category_then_date';
 
-    const sorted = [...payload.emails].sort((a, b) => {
-      if (sortBy === 'category_then_date') {
-        const catCmp = (a.category || '').localeCompare(b.category || '', 'id');
-        if (catCmp !== 0) return catCmp;
+    const sorted = [...payload.records].sort((a, b) => {
+      if (sortBy === 'sender_category_then_date') {
+        const cmp = (a.senderCategory || '').localeCompare(b.senderCategory || '', 'id');
+        if (cmp !== 0) return cmp;
+        return new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime();
+      }
+      if (sortBy === 'risk_desc') {
+        const rDiff = (RISK_ORDER[b.riskLevel] || 0) - (RISK_ORDER[a.riskLevel] || 0);
+        if (rDiff !== 0) return rDiff;
         return new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime();
       }
       if (sortBy === 'date_asc') {
         return new Date(a.receivedAt).getTime() - new Date(b.receivedAt).getTime();
-      }
-      if (sortBy === 'sender_asc') {
-        return (a.senderName || '').localeCompare(b.senderName || '', 'id');
       }
       return new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime();
     });
 
     try {
       const workbook = new ExcelJS.Workbook();
-      workbook.creator = 'RekapMail';
+      workbook.creator = 'Rekap HOC Outlook';
       workbook.created = new Date();
+      const usedNames = new Set<string>();
 
-      const usedSheetNames = new Set<string>();
+      // Sheet 1: Master HOC Register
+      const mainSheet = workbook.addWorksheet(makeUniqueSheetName('Rekap HOC', usedNames));
+      populateHocSheet(mainSheet, sorted, includeRawBodyColumn);
 
-      // Sheet 1: Master email recap table
-      const mainSheetName = makeUniqueSheetName('Rekap Semua Email', usedSheetNames);
-      const mainSheet = workbook.addWorksheet(mainSheetName);
-      populateEmailSheet(mainSheet, sorted, includeNotesColumn, includeFullBodyColumn);
-
-      // Sheet 2: Category summary table
+      // Sheet 2: HSE Summary by Sender Category & Hazard Type
       if (includeSummarySheet) {
-        const summarySheetName = makeUniqueSheetName('Ringkasan Kategori', usedSheetNames);
-        const summarySheet = workbook.addWorksheet(summarySheetName);
+        const summarySheet = workbook.addWorksheet(
+          makeUniqueSheetName('Ringkasan HOC', usedNames)
+        );
         summarySheet.columns = [
           { header: 'No', key: 'no', width: 6 },
-          { header: 'Kategori Pengirim', key: 'category', width: 28 },
-          { header: 'Jumlah Email', key: 'count', width: 15 },
-          { header: 'Persentase', key: 'percent', width: 14 },
-          { header: 'Belum Dibaca', key: 'unread', width: 15 },
-          { header: 'Dengan Lampiran', key: 'attachments', width: 18 },
-          { header: 'Email Masuk Terbaru', key: 'latest', width: 20 },
+          { header: 'Kategori Pengirim / Departemen', key: 'category', width: 28 },
+          { header: 'Total HOC', key: 'total', width: 13 },
+          { header: 'Risiko Tinggi', key: 'high', width: 14 },
+          { header: 'Risiko Sedang', key: 'medium', width: 14 },
+          { header: 'Risiko Rendah', key: 'low', width: 14 },
+          { header: 'Open', key: 'open', width: 11 },
+          { header: 'In Progress', key: 'progress', width: 13 },
+          { header: 'Closed', key: 'closed', width: 11 },
+          { header: 'Masuk Terbaru', key: 'latest', width: 16 },
         ];
         summarySheet.views = [{ state: 'frozen', ySplit: 1 }];
 
-        const sHeader = summarySheet.getRow(1);
-        sHeader.height = 26;
-        sHeader.eachCell((cell) => {
+        const header = summarySheet.getRow(1);
+        header.height = 26;
+        header.eachCell((cell) => {
           cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
           cell.fill = {
             type: 'pattern',
@@ -783,29 +773,30 @@ async function startServer(): Promise<void> {
           cell.alignment = { vertical: 'middle', horizontal: 'left' };
         });
 
-        const groupedMap = new Map<string, ExportEmailPayload[]>();
+        const bySenderCat = new Map<string, ExportHocPayload[]>();
         for (const item of sorted) {
-          const cat = item.category || 'Umum & Lainnya';
-          const list = groupedMap.get(cat) || [];
+          const cat = item.senderCategory || 'Umum / Lainnya';
+          const list = bySenderCat.get(cat) || [];
           list.push(item);
-          groupedMap.set(cat, list);
+          bySenderCat.set(cat, list);
         }
 
-        const groupedEntries = Array.from(groupedMap.entries()).sort((a, b) => b[1].length - a[1].length);
-        groupedEntries.forEach(([category, list], idx) => {
-          const unread = list.filter((e) => !e.isRead).length;
-          const withAtt = list.filter((e) => e.hasAttachments).length;
-          const latestTs = Math.max(...list.map((e) => new Date(e.receivedAt).getTime() || 0));
-          const latest = latestTs > 0 ? formatDateForExcel(new Date(latestTs).toISOString()).dateStr : '-';
-          const pct = `${((list.length / sorted.length) * 100).toFixed(1)}%`;
+        const entries = Array.from(bySenderCat.entries()).sort((a, b) => b[1].length - a[1].length);
+        entries.forEach(([cat, list], idx) => {
+          const latestTs = Math.max(...list.map((r) => new Date(r.receivedAt).getTime() || 0));
+          const latest =
+            latestTs > 0 ? formatDateForExcel(new Date(latestTs).toISOString()).dateStr : '-';
 
           const row = summarySheet.addRow({
             no: idx + 1,
-            category: sanitizeExcelCell(category),
-            count: list.length,
-            percent: pct,
-            unread,
-            attachments: withAtt,
+            category: sanitizeExcelCell(cat),
+            total: list.length,
+            high: list.filter((r) => r.riskLevel === 'Tinggi').length,
+            medium: list.filter((r) => r.riskLevel === 'Sedang').length,
+            low: list.filter((r) => r.riskLevel === 'Rendah').length,
+            open: list.filter((r) => r.status === 'Open').length,
+            progress: list.filter((r) => r.status === 'In Progress').length,
+            closed: list.filter((r) => r.status === 'Closed').length,
             latest,
           });
           row.height = 22;
@@ -818,14 +809,16 @@ async function startServer(): Promise<void> {
           });
         });
 
-        // Total footer row
         const totalRow = summarySheet.addRow({
           no: '',
           category: 'TOTAL',
-          count: sorted.length,
-          percent: '100.0%',
-          unread: sorted.filter((e) => !e.isRead).length,
-          attachments: sorted.filter((e) => e.hasAttachments).length,
+          total: sorted.length,
+          high: sorted.filter((r) => r.riskLevel === 'Tinggi').length,
+          medium: sorted.filter((r) => r.riskLevel === 'Sedang').length,
+          low: sorted.filter((r) => r.riskLevel === 'Rendah').length,
+          open: sorted.filter((r) => r.status === 'Open').length,
+          progress: sorted.filter((r) => r.status === 'In Progress').length,
+          closed: sorted.filter((r) => r.status === 'Closed').length,
           latest: '-',
         });
         totalRow.height = 24;
@@ -843,27 +836,24 @@ async function startServer(): Promise<void> {
         });
       }
 
-      // Sheets 3+: Separate worksheet per sender category
-      if (splitSheetByCategory) {
-        const byCat = new Map<string, ExportEmailPayload[]>();
+      // Optional separate tab per Sender Category / Department
+      if (splitSheetBySenderCategory) {
+        const grouped = new Map<string, ExportHocPayload[]>();
         for (const item of sorted) {
-          const cat = item.category || 'Umum & Lainnya';
-          const list = byCat.get(cat) || [];
+          const cat = item.senderCategory || 'Umum / Lainnya';
+          const list = grouped.get(cat) || [];
           list.push(item);
-          byCat.set(cat, list);
+          grouped.set(cat, list);
         }
-
-        const catKeys = Array.from(byCat.keys()).sort((a, b) => a.localeCompare(b, 'id'));
-        for (const cat of catKeys) {
-          const list = byCat.get(cat) || [];
-          const tabName = makeUniqueSheetName(cat, usedSheetNames);
-          const tabSheet = workbook.addWorksheet(tabName);
-          populateEmailSheet(tabSheet, list, includeNotesColumn, includeFullBodyColumn);
+        const sortedKeys = Array.from(grouped.keys()).sort((a, b) => a.localeCompare(b, 'id'));
+        for (const cat of sortedKeys) {
+          const tab = workbook.addWorksheet(makeUniqueSheetName(cat, usedNames));
+          populateHocSheet(tab, grouped.get(cat) || [], includeRawBodyColumn);
         }
       }
 
-      const rawFileName = (opts.fileName || 'rekap-email-outlook').replace(/[^a-zA-Z0-9._-]/g, '-');
-      const finalFileName = rawFileName.endsWith('.xlsx') ? rawFileName : `${rawFileName}.xlsx`;
+      const rawName = (opts.fileName || 'rekap-hoc-outlook').replace(/[^a-zA-Z0-9._-]/g, '-');
+      const finalFileName = rawName.endsWith('.xlsx') ? rawName : `${rawName}.xlsx`;
 
       const buffer = await workbook.xlsx.writeBuffer();
       res.setHeader(
@@ -873,7 +863,7 @@ async function startServer(): Promise<void> {
       res.setHeader('Content-Disposition', `attachment; filename="${finalFileName}"`);
       res.send(Buffer.from(buffer));
     } catch {
-      res.status(500).json({ error: 'Gagal membuat file Excel (.xlsx).' });
+      res.status(500).json({ error: 'Gagal membuat file Excel HOC (.xlsx).' });
     }
   });
 
@@ -892,7 +882,7 @@ async function startServer(): Promise<void> {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`RekapMail server running on http://0.0.0.0:${PORT}`);
+    console.log(`Rekap HOC server running on http://0.0.0.0:${PORT}`);
   });
 }
 

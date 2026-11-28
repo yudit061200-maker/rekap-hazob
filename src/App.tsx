@@ -1,70 +1,62 @@
+import { FileSpreadsheet, Upload, X } from 'lucide-react';
+import { DragEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { HocDetailDrawer } from './components/HocDetailDrawer';
+import { HocExportModal } from './components/HocExportModal';
+import { HocSourcesView } from './components/HocSourcesView';
+import { HocSummaryView } from './components/HocSummaryView';
+import { HocSortOrder, HocTableView } from './components/HocTableView';
 import {
-  BarChart3,
-  FileSpreadsheet,
-  FolderSync,
-  LogOut,
-  Menu,
-  SlidersHorizontal,
-  Table2,
-  Upload,
-  X,
-} from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CategoryRulesView } from './components/CategoryRulesView';
-import { CategorySummaryView } from './components/CategorySummaryView';
-import { EmailDetailDrawer } from './components/EmailDetailDrawer';
-import { EmailRecapTable, TableSortOrder } from './components/EmailRecapTable';
-import { ExportExcelModal } from './components/ExportExcelModal';
-import { OutlookConnectView } from './components/OutlookConnectView';
-import {
-  ActiveNavSection,
-  CategoryRule,
-  EmailRecord,
+  ActiveHocTab,
+  HocRecord,
+  HocStatus,
   OutlookConfigStatus,
   OutlookFolder,
   OutlookUser,
-} from './types/email';
+  SenderCategoryRule,
+} from './types/hoc';
 import {
-  buildAutoSummary,
-  categorizeEmail,
-  DEFAULT_CATEGORY_NAME,
-  DEFAULT_CATEGORY_RULES,
-  extractDomain,
-  reapplyCategorization,
-} from './utils/categorizer';
-import { parseUploadedEmailFiles } from './utils/emailParser';
+  collectDroppedFiles,
+  DEFAULT_HOC_FILTER_KEYWORDS,
+  DEFAULT_SENDER_CATEGORY,
+  DEFAULT_SENDER_CATEGORY_RULES,
+  detectHocEmail,
+  extractHocFromEmail,
+  parseDirectOutlookDragPayload,
+  parsePastedHocEmail,
+  parseUploadedHocFiles,
+} from './utils/hocParser';
 
-interface GraphMessageResponseItem {
+interface GraphMessageItem {
   id: string;
   receivedAt: string;
   senderName: string;
   senderEmail: string;
-  recipients: string;
   subject: string;
-  bodyPreview: string;
   bodyText: string;
   hasAttachments: boolean;
-  isRead: boolean;
-  importance: 'high' | 'normal' | 'low';
-  folder: string;
 }
 
-const SECTION_LABELS: Record<ActiveNavSection, string> = {
-  table: 'Tabel Rekap Email',
-  summary: 'Ringkasan Kategori',
-  rules: 'Aturan Kategorisasi',
-  outlook: 'Koneksi Outlook & Impor',
-};
+const RISK_WEIGHT = { Tinggi: 3, Sedang: 2, Rendah: 1 };
 
 export default function App() {
-  const [activeSection, setActiveSection] = useState<ActiveNavSection>('table');
-  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<ActiveHocTab>('register');
 
-  // Core state: emails & sender categorization rules
-  const [emails, setEmails] = useState<EmailRecord[]>([]);
-  const [rules, setRules] = useState<CategoryRule[]>(DEFAULT_CATEGORY_RULES);
+  // Core HOC state
+  const [records, setRecords] = useState<HocRecord[]>([]);
+  const [senderRules, setSenderRules] = useState<SenderCategoryRule[]>(
+    DEFAULT_SENDER_CATEGORY_RULES
+  );
+  const [hocKeywords, setHocKeywords] = useState<string[]>(DEFAULT_HOC_FILTER_KEYWORDS);
+  const [onlyHocEmails, setOnlyHocEmails] = useState<boolean>(true);
 
-  // Outlook OAuth session (held strictly in React memory — never in localStorage)
+  // Global drag-and-drop overlay state
+  const [isWindowDragging, setIsWindowDragging] = useState(false);
+  const [importProgress, setImportProgress] = useState<{ processed: number; total: number } | null>(
+    null
+  );
+  const dragDepthRef = useRef(0);
+
+  // Outlook OAuth session (held strictly in React memory)
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [outlookUser, setOutlookUser] = useState<OutlookUser | null>(null);
   const [configStatus, setConfigStatus] = useState<OutlookConfigStatus | null>(null);
@@ -72,47 +64,62 @@ export default function App() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
-  // Table filter & view controls
-  const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('ALL');
+  // Table filters
   const [searchQuery, setSearchQuery] = useState('');
+  const [senderCategoryFilter, setSenderCategoryFilter] = useState('ALL');
+  const [hazardTypeFilter, setHazardTypeFilter] = useState('ALL');
+  const [riskFilter, setRiskFilter] = useState('ALL');
+  const [statusFilter, setStatusFilter] = useState('ALL');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
-  const [onlyUnread, setOnlyUnread] = useState(false);
-  const [onlyWithAttachments, setOnlyWithAttachments] = useState(false);
-  const [sortOrder, setSortOrder] = useState<TableSortOrder>('category_then_date');
-  const [groupByCategory, setGroupByCategory] = useState(true);
+  const [sortOrder, setSortOrder] = useState<HocSortOrder>('sender_category_then_date');
+  const [groupBySenderCategory, setGroupBySenderCategory] = useState(true);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
-  // Modals & drawers
-  const [activeDetailEmailId, setActiveDetailEmailId] = useState<string | null>(null);
+  // Modals & notifications
+  const [activeDetailId, setActiveDetailId] = useState<string | null>(null);
   const [exportModalOpen, setExportModalOpen] = useState(false);
-  const [toastMessage, setToastMessage] = useState<{ type: 'info' | 'error'; text: string } | null>(
+  const [toast, setToast] = useState<{ type: 'info' | 'warning' | 'error'; text: string } | null>(
     null
   );
 
-  const globalFileInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const showToast = useCallback((text: string, type: 'info' | 'error' = 'info') => {
-    setToastMessage({ text, type });
-    window.setTimeout(() => {
-      setToastMessage((curr) => (curr?.text === text ? null : curr));
-    }, 4500);
+  const showToast = useCallback(
+    (text: string, type: 'info' | 'warning' | 'error' = 'info') => {
+      setToast({ text, type });
+      window.setTimeout(() => {
+        setToast((curr) => (curr?.text === text ? null : curr));
+      }, 6500);
+    },
+    []
+  );
+
+  const mergeIncomingRecords = useCallback((incoming: HocRecord[]) => {
+    let addedCount = 0;
+    setRecords((prev) => {
+      const map = new Map(prev.map((r) => [r.id, r]));
+      for (const item of incoming) {
+        if (!map.has(item.id)) {
+          map.set(item.id, item);
+          addedCount += 1;
+        }
+      }
+      return Array.from(map.values());
+    });
+    return addedCount;
   }, []);
 
-  // Load Microsoft OAuth configuration status on mount
   useEffect(() => {
     fetch('/api/auth/microsoft/config')
       .then((res) => (res.ok ? res.json() : null))
       .then((data: OutlookConfigStatus | null) => {
         if (data) setConfigStatus(data);
       })
-      .catch(() => {
-        // Ignore network errors on initial check
-      });
+      .catch(() => {});
   }, []);
 
-  // Sync messages from Microsoft Graph API
-  const syncOutlookMessages = useCallback(
+  const syncOutlookHoc = useCallback(
     async (
       token: string,
       params: { folder: OutlookFolder; top: number; startDate: string; endDate: string }
@@ -131,81 +138,66 @@ export default function App() {
         const res = await fetch(`/api/outlook/messages?${qs.toString()}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
-        const data = (await res.json()) as {
-          messages?: GraphMessageResponseItem[];
-          error?: string;
-        };
+        const data = (await res.json()) as { messages?: GraphMessageItem[]; error?: string };
         if (!res.ok) {
-          throw new Error(data.error || 'Gagal menarik email dari Microsoft Outlook.');
+          throw new Error(data.error || 'Gagal membaca kotak masuk Microsoft Outlook.');
         }
 
-        const fetched = (data.messages || []).map((msg): EmailRecord => {
-          const cat = categorizeEmail(msg.senderEmail, msg.senderName, msg.subject, rules);
-          return {
-            id: `outlook-${msg.id}`,
-            receivedAt: msg.receivedAt,
-            senderName: msg.senderName,
-            senderEmail: msg.senderEmail,
-            senderDomain: extractDomain(msg.senderEmail),
-            recipients: msg.recipients,
-            subject: msg.subject,
-            summary: buildAutoSummary(msg.bodyText, msg.bodyPreview),
-            bodyText: msg.bodyText,
-            category: cat.category,
-            categoryAutoMatched: cat.autoMatched,
-            matchedRuleLabel: cat.matchedRuleLabel,
-            hasAttachments: msg.hasAttachments,
-            attachmentNames: [],
-            isRead: msg.isRead,
-            importance: msg.importance,
-            folder: msg.folder,
-            source: 'outlook_api',
-            notes: '',
-          };
-        });
+        const fetchedRaw = data.messages || [];
+        const extracted: HocRecord[] = [];
+        let skippedNonHoc = 0;
 
-        setEmails((prev) => {
-          const existingMap = new Map(prev.map((e) => [e.id, e]));
-          for (const item of fetched) {
-            const existing = existingMap.get(item.id);
-            if (existing) {
-              existingMap.set(item.id, {
-                ...item,
-                notes: existing.notes,
-                category: existing.categoryAutoMatched ? item.category : existing.category,
-                categoryAutoMatched: existing.categoryAutoMatched,
-              });
-            } else {
-              existingMap.set(item.id, item);
-            }
+        for (const msg of fetchedRaw) {
+          const detection = detectHocEmail(msg.subject, msg.bodyText, hocKeywords);
+          if (onlyHocEmails && !detection.isHoc) {
+            skippedNonHoc += 1;
+            continue;
           }
-          return Array.from(existingMap.values());
-        });
+          extracted.push(
+            extractHocFromEmail({
+              id: `outlook-${msg.id}`,
+              receivedAt: msg.receivedAt,
+              senderName: msg.senderName,
+              senderEmail: msg.senderEmail,
+              subject: msg.subject,
+              bodyText: msg.bodyText,
+              hasAttachments: msg.hasAttachments,
+              attachmentNames: [],
+              source: 'outlook_api',
+              senderRules,
+              matchedHocKeyword: detection.matchedKeyword,
+            })
+          );
+        }
 
-        const msgText = `Berhasil menyinkronkan ${fetched.length} email dari Microsoft Outlook.`;
-        setSyncNotice(msgText);
-        showToast(msgText, 'info');
-        setActiveSection('table');
+        mergeIncomingRecords(extracted);
+
+        const summaryText =
+          skippedNonHoc > 0
+            ? `${extracted.length} email Hazard Observation Card dimuat (${skippedNonHoc} email non-HOC dilewati otomatis).`
+            : `${extracted.length} email Hazard Observation Card dimuat dari Microsoft Outlook.`;
+        setSyncNotice(summaryText);
+        showToast(summaryText, 'info');
+        if (extracted.length > 0) setActiveTab('register');
       } catch (err) {
-        const errText = err instanceof Error ? err.message : 'Gagal sinkronisasi Outlook.';
-        setSyncError(errText);
-        showToast(errText, 'error');
+        const msg = err instanceof Error ? err.message : 'Gagal sinkronisasi Outlook.';
+        setSyncError(msg);
+        showToast(msg, 'error');
       } finally {
         setIsSyncing(false);
       }
     },
-    [rules, showToast]
+    [hocKeywords, onlyHocEmails, senderRules, mergeIncomingRecords, showToast]
   );
 
-  // Listen for OAuth popup postMessage completion
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
       const origin = event.origin;
-      const isTrustedOrigin =
+      const trusted =
         origin === window.location.origin ||
         origin.endsWith('.run.app') ||
         origin.includes('localhost');
-      if (!isTrustedOrigin) return;
+      if (!trusted) return;
 
       const payload = event.data as {
         type?: string;
@@ -218,26 +210,24 @@ export default function App() {
 
       if (payload.type === 'OAUTH_AUTH_SUCCESS' && payload.sessionToken) {
         setSessionToken(payload.sessionToken);
-        if (payload.user) {
-          setOutlookUser(payload.user);
-        }
+        if (payload.user) setOutlookUser(payload.user);
         setSyncError(null);
-        void syncOutlookMessages(payload.sessionToken, {
+        void syncOutlookHoc(payload.sessionToken, {
           folder: 'inbox',
-          top: 100,
+          top: 150,
           startDate: '',
           endDate: '',
         });
       } else if (payload.type === 'OAUTH_AUTH_ERROR') {
-        const errMsg = payload.error || 'Otorisasi Microsoft Outlook dibatalkan.';
-        setSyncError(errMsg);
-        showToast(errMsg, 'error');
+        const msg = payload.error || 'Otorisasi Microsoft Outlook dibatalkan.';
+        setSyncError(msg);
+        showToast(msg, 'error');
       }
     };
 
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [syncOutlookMessages, showToast]);
+  }, [syncOutlookHoc, showToast]);
 
   const handleConnectOutlook = async () => {
     setSyncError(null);
@@ -247,15 +237,12 @@ export default function App() {
       if (!res.ok || !data.url) {
         throw new Error(data.error || 'Gagal mendapatkan URL otorisasi Microsoft.');
       }
-
-      const authPopup = window.open(data.url, 'outlook_oauth_popup', 'width=600,height=720');
-      if (!authPopup) {
-        setSyncError(
-          'Jendela popup diblokir oleh browser. Izinkan popup untuk situs ini lalu coba kembali.'
-        );
+      const popup = window.open(data.url, 'outlook_hoc_oauth', 'width=600,height=720');
+      if (!popup) {
+        setSyncError('Popup diblokir browser. Izinkan popup lalu coba kembali.');
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menghubungkan Microsoft Outlook.';
+      const msg = err instanceof Error ? err.message : 'Gagal menghubungkan Outlook.';
       setSyncError(msg);
       showToast(msg, 'error');
     }
@@ -270,141 +257,194 @@ export default function App() {
     }
     setSessionToken(null);
     setOutlookUser(null);
-    setSyncNotice('Koneksi Microsoft Outlook diputuskan.');
+    setSyncNotice('Koneksi akun Microsoft Outlook diputuskan.');
   };
 
-  const handleImportFiles = async (files: FileList | File[]) => {
-    const { records, errors } = await parseUploadedEmailFiles(files, rules);
+  const handleImportFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const fileArray = Array.from(files);
+      if (fileArray.length === 0) return;
 
-    if (records.length > 0) {
-      setEmails((prev) => {
-        const existingMap = new Map(prev.map((e) => [e.id, e]));
-        for (const item of records) {
-          if (!existingMap.has(item.id)) {
-            existingMap.set(item.id, item);
-          }
+      setSyncError(null);
+      setImportProgress({ processed: 0, total: fileArray.length });
+
+      try {
+        // For deliberate user file drag/select, import all dropped Outlook emails immediately without dropping typos
+        const { records: parsed, errors } = await parseUploadedHocFiles(
+          fileArray,
+          senderRules,
+          hocKeywords,
+          false,
+          (processed, total) => setImportProgress({ processed, total })
+        );
+
+        if (parsed.length > 0) {
+          mergeIncomingRecords(parsed);
+          const msg = `${parsed.length} email HOC Outlook berhasil diekstrak ke tabel.`;
+          setSyncNotice(msg);
+          showToast(msg, 'info');
+          setActiveTab('register');
         }
-        return Array.from(existingMap.values());
-      });
-      const msg = `${records.length} email berhasil diimpor dan dikategorikan otomatis.`;
-      setSyncNotice(msg);
-      showToast(msg, 'info');
-      setActiveSection('table');
-    }
 
-    if (errors.length > 0) {
-      const errText = errors[0];
-      setSyncError(errText);
-      showToast(errText, 'error');
+        if (errors.length > 0) {
+          const errMsg =
+            errors.length > 1
+              ? `${errors[0]} (+${errors.length - 1} file lain dilewati)`
+              : errors[0];
+          setSyncError(errMsg);
+          showToast(errMsg, 'error');
+        }
+      } finally {
+        setImportProgress(null);
+      }
+    },
+    [senderRules, hocKeywords, mergeIncomingRecords, showToast]
+  );
+
+  // Unified handler for dropping Outlook emails (.msg, .eml, folders, or direct Classic Outlook drag)
+  const handleDataTransferDrop = useCallback(
+    async (dataTransfer: DataTransfer) => {
+      const droppedFiles = await collectDroppedFiles(dataTransfer);
+      if (droppedFiles.length > 0) {
+        await handleImportFiles(droppedFiles);
+        return;
+      }
+
+      // Fallback when dragging directly from Classic Outlook Windows straight into Chrome/Edge
+      const directResult = parseDirectOutlookDragPayload(dataTransfer, senderRules, hocKeywords);
+      if (directResult.records.length > 0) {
+        mergeIncomingRecords(directResult.records);
+        setActiveTab('register');
+        if (directResult.isHeaderOnlyDrag) {
+          const notice = `${directResult.records.length} email ditangkap dari seret langsung Classic Outlook (hanya judul & pengirim). Untuk mengekstrak isi deskripsi bahaya & tindakan perbaikan secara penuh, seret email ke folder Desktop dulu lalu jatuhkan file .msg-nya ke sini.`;
+          setSyncNotice(notice);
+          showToast(notice, 'warning');
+        } else {
+          const notice = `${directResult.records.length} email HOC berhasil diekstrak dari teks yang diseret.`;
+          setSyncNotice(notice);
+          showToast(notice, 'info');
+        }
+        return;
+      }
+
+      showToast(
+        'Tidak ada file email Outlook (.msg / .eml) yang terbaca dari tarikan tersebut. Jika menggunakan Classic Outlook Windows, seret email ke folder Desktop dulu lalu jatuhkan file .msg ke layar ini.',
+        'warning'
+      );
+    },
+    [handleImportFiles, senderRules, hocKeywords, mergeIncomingRecords, showToast]
+  );
+
+  // Global window-level drag & drop handlers
+  const handleRootDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsWindowDragging(true);
+  };
+
+  const handleRootDragOver = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleRootDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsWindowDragging(false);
     }
   };
 
-  // All available categories (from rules + existing emails + fallback)
-  const allCategories = useMemo(() => {
+  const handleRootDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsWindowDragging(false);
+    void handleDataTransferDrop(e.dataTransfer);
+  };
+
+  const handleParsePastedText = (rawText: string) => {
+    const parsed = parsePastedHocEmail(rawText, senderRules, hocKeywords);
+    if (parsed.length === 0) return;
+    mergeIncomingRecords(parsed);
+    const msg = `${parsed.length} email HOC berhasil diekstrak dari teks yang ditempel.`;
+    setSyncNotice(msg);
+    showToast(msg, 'info');
+    setActiveTab('register');
+  };
+
+  const senderCategories = useMemo(() => {
     const set = new Set<string>();
-    for (const r of rules) set.add(r.category);
-    for (const e of emails) set.add(e.category);
-    set.add(DEFAULT_CATEGORY_NAME);
+    for (const r of senderRules) set.add(r.category);
+    for (const rec of records) set.add(rec.senderCategory);
+    set.add(DEFAULT_SENDER_CATEGORY);
     return Array.from(set);
-  }, [rules, emails]);
+  }, [senderRules, records]);
 
-  const categoryCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const e of emails) {
-      counts.set(e.category, (counts.get(e.category) || 0) + 1);
-    }
-    return counts;
-  }, [emails]);
-
-  const accentMap = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const r of rules) map.set(r.category, r.accentHex);
-    return map;
-  }, [rules]);
-
-  // Filtered and sorted emails for table & export
-  const filteredEmails = useMemo(() => {
+  const filteredRecords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const fromTs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : null;
     const toTs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : null;
 
-    const filtered = emails.filter((e) => {
-      if (selectedCategoryFilter !== 'ALL' && e.category !== selectedCategoryFilter) {
+    const filtered = records.filter((rec) => {
+      if (senderCategoryFilter !== 'ALL' && rec.senderCategory !== senderCategoryFilter) {
         return false;
       }
-      if (onlyUnread && e.isRead) return false;
-      if (onlyWithAttachments && !e.hasAttachments) return false;
+      if (hazardTypeFilter !== 'ALL' && rec.hazardType !== hazardTypeFilter) return false;
+      if (riskFilter !== 'ALL' && rec.riskLevel !== riskFilter) return false;
+      if (statusFilter !== 'ALL' && rec.status !== statusFilter) return false;
 
-      const ts = new Date(e.receivedAt).getTime();
+      const ts = new Date(rec.receivedAt).getTime();
       if (fromTs !== null && !Number.isNaN(ts) && ts < fromTs) return false;
       if (toTs !== null && !Number.isNaN(ts) && ts > toTs) return false;
 
       if (q) {
-        const hay = `${e.senderName} ${e.senderEmail} ${e.subject} ${e.summary} ${e.category} ${e.notes}`.toLowerCase();
+        const hay =
+          `${rec.reporterName} ${rec.reporterEmail} ${rec.senderCategory} ${rec.location} ${rec.hazardType} ${rec.hazardDescription} ${rec.correctiveAction} ${rec.pic} ${rec.subject}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
 
     return filtered.sort((a, b) => {
-      if (sortOrder === 'category_then_date') {
-        const c = a.category.localeCompare(b.category, 'id');
-        if (c !== 0) return c;
+      if (sortOrder === 'sender_category_then_date') {
+        const cmp = a.senderCategory.localeCompare(b.senderCategory, 'id');
+        if (cmp !== 0) return cmp;
+        return new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime();
+      }
+      if (sortOrder === 'risk_desc') {
+        const diff = RISK_WEIGHT[b.riskLevel] - RISK_WEIGHT[a.riskLevel];
+        if (diff !== 0) return diff;
         return new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime();
       }
       if (sortOrder === 'date_asc') {
         return new Date(a.receivedAt).getTime() - new Date(b.receivedAt).getTime();
       }
-      if (sortOrder === 'sender_asc') {
-        return a.senderName.localeCompare(b.senderName, 'id');
-      }
       return new Date(b.receivedAt).getTime() - new Date(a.receivedAt).getTime();
     });
   }, [
-    emails,
-    selectedCategoryFilter,
-    onlyUnread,
-    onlyWithAttachments,
+    records,
+    searchQuery,
+    senderCategoryFilter,
+    hazardTypeFilter,
+    riskFilter,
+    statusFilter,
     dateFrom,
     dateTo,
-    searchQuery,
     sortOrder,
   ]);
 
-  const handleQuickDateRange = (days: number | null) => {
-    if (days === null) {
-      setDateFrom('');
-      setDateTo('');
-      return;
-    }
-    const end = new Date();
-    const start = new Date();
-    start.setDate(end.getDate() - days);
-    setDateFrom(start.toISOString().slice(0, 10));
-    setDateTo(end.toISOString().slice(0, 10));
+  const handleUpdateRecord = (id: string, patch: Partial<HocRecord>) => {
+    setRecords((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
   };
 
   const handleResetFilters = () => {
-    setSelectedCategoryFilter('ALL');
     setSearchQuery('');
+    setSenderCategoryFilter('ALL');
+    setHazardTypeFilter('ALL');
+    setRiskFilter('ALL');
+    setStatusFilter('ALL');
     setDateFrom('');
     setDateTo('');
-    setOnlyUnread(false);
-    setOnlyWithAttachments(false);
-  };
-
-  const handleUpdateRowCategory = (id: string, category: string) => {
-    setEmails((prev) =>
-      prev.map((e) =>
-        e.id === id
-          ? { ...e, category, categoryAutoMatched: false, matchedRuleLabel: 'Diubah manual' }
-          : e
-      )
-    );
-  };
-
-  const handleUpdateRowNotes = (id: string, notes: string) => {
-    setEmails((prev) => prev.map((e) => (e.id === id ? { ...e, notes } : e)));
   };
 
   const handleToggleSelectRow = (id: string) => {
@@ -417,240 +457,81 @@ export default function App() {
   };
 
   const handleToggleSelectAllVisible = () => {
-    const allVisibleSelected =
-      filteredEmails.length > 0 && filteredEmails.every((e) => selectedIds.has(e.id));
-    if (allVisibleSelected) {
+    const allSelected =
+      filteredRecords.length > 0 && filteredRecords.every((r) => selectedIds.has(r.id));
+    if (allSelected) {
       setSelectedIds((prev) => {
         const next = new Set(prev);
-        for (const e of filteredEmails) next.delete(e.id);
+        for (const r of filteredRecords) next.delete(r.id);
         return next;
       });
     } else {
       setSelectedIds((prev) => {
         const next = new Set(prev);
-        for (const e of filteredEmails) next.add(e.id);
+        for (const r of filteredRecords) next.add(r.id);
         return next;
       });
     }
   };
 
-  const handleBulkUpdateCategory = (category: string) => {
-    setEmails((prev) =>
-      prev.map((e) =>
-        selectedIds.has(e.id)
-          ? { ...e, category, categoryAutoMatched: false, matchedRuleLabel: 'Diubah massal' }
-          : e
-      )
+  const handleBulkUpdateStatus = (status: HocStatus) => {
+    setRecords((prev) => prev.map((r) => (selectedIds.has(r.id) ? { ...r, status } : r)));
+    showToast(`Status ${selectedIds.size} HOC diperbarui menjadi ${status}.`, 'info');
+    setSelectedIds(new Set());
+  };
+
+  const handleBulkUpdateSenderCategory = (senderCategory: string) => {
+    setRecords((prev) =>
+      prev.map((r) => (selectedIds.has(r.id) ? { ...r, senderCategory } : r))
     );
-    showToast(`Kategori diperbarui untuk ${selectedIds.size} email terpilih.`, 'info');
+    showToast(`Kategori pengirim diperbarui untuk ${selectedIds.size} HOC.`, 'info');
     setSelectedIds(new Set());
   };
 
   const handleBulkDeleteSelected = () => {
     const count = selectedIds.size;
-    setEmails((prev) => prev.filter((e) => !selectedIds.has(e.id)));
+    setRecords((prev) => prev.filter((r) => !selectedIds.has(r.id)));
     setSelectedIds(new Set());
-    showToast(`${count} email dihapus dari tabel rekap.`, 'info');
+    showToast(`${count} HOC dihapus dari tabel rekap.`, 'info');
   };
 
-  // Rule management handlers
-  const handleAddRule = (rule: Omit<CategoryRule, 'id'>) => {
-    const newRule: CategoryRule = {
-      ...rule,
-      id: `rule-${Date.now()}`,
-    };
-    setRules((prev) => [newRule, ...prev]);
-    showToast(`Aturan kategori "${rule.category}" ditambahkan.`, 'info');
-  };
-
-  const handleUpdateRule = (id: string, patch: Partial<CategoryRule>) => {
-    setRules((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
-  };
-
-  const handleDeleteRule = (id: string) => {
-    setRules((prev) => prev.filter((r) => r.id !== id));
-  };
-
-  const handleResetDefaultRules = () => {
-    setRules(DEFAULT_CATEGORY_RULES);
-    showToast('Aturan kategorisasi dikembalikan ke pengaturan bawaan.', 'info');
-  };
-
-  const handleReapplyRules = (overwriteManual: boolean) => {
-    setEmails((prev) => reapplyCategorization(prev, rules, overwriteManual));
-  };
-
-  const activeDetailEmail = useMemo(
-    () => emails.find((e) => e.id === activeDetailEmailId) || null,
-    [emails, activeDetailEmailId]
-  );
-
-  const navItems: Array<{ id: ActiveNavSection; label: string; icon: typeof Table2 }> = [
-    { id: 'table', label: 'Tabel Rekap', icon: Table2 },
-    { id: 'summary', label: 'Ringkasan Kategori', icon: BarChart3 },
-    { id: 'rules', label: 'Aturan Kategori', icon: SlidersHorizontal },
-    { id: 'outlook', label: 'Koneksi Outlook', icon: FolderSync },
-  ];
-
-  const sidebarContent = (
-    <div className="flex h-full flex-col bg-white">
-      {/* Brand header */}
-      <div className="flex h-14 items-center justify-between border-b border-slate-200 px-5">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <svg
-            viewBox="0 0 24 24"
-            className="h-6 w-6 shrink-0"
-            aria-hidden="true"
-          >
-            <rect x="2" y="3" width="20" height="18" rx="3" fill="#0F4C81" />
-            <path d="M2 8.5h20" stroke="#ffffff" strokeWidth="1.5" strokeOpacity="0.4" />
-            <path d="M9 8.5v12.5" stroke="#ffffff" strokeWidth="1.5" strokeOpacity="0.4" />
-            <rect x="13" y="12" width="6.5" height="6.5" rx="1" fill="#15803D" />
-          </svg>
-          <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap">
-            RekapMail
-          </span>
-        </div>
-        <button
-          type="button"
-          onClick={() => setMobileSidebarOpen(false)}
-          className="rounded p-1.5 text-slate-500 hover:bg-slate-100 lg:hidden"
-          aria-label="Tutup navigasi"
-        >
-          <X className="h-4 w-4" />
-        </button>
-      </div>
-
-      {/* Primary workspace navigation */}
-      <nav className="px-3 py-4 space-y-1" aria-label="Menu utama">
-        {navItems.map((item) => {
-          const Icon = item.icon;
-          const isActive = activeSection === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                setActiveSection(item.id);
-                setMobileSidebarOpen(false);
-              }}
-              className={`flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
-                isActive
-                  ? 'bg-sky-50 text-sky-950 font-semibold'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'text-sky-900' : 'text-slate-400'}`} />
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
-      </nav>
-
-      {/* Quick category filter list */}
-      <div className="flex-1 overflow-y-auto border-t border-slate-200 px-3 py-4">
-        <p className="px-3 text-[11px] font-semibold text-slate-500">Kategori Pengirim</p>
-        <div className="mt-2 space-y-0.5">
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedCategoryFilter('ALL');
-              setActiveSection('table');
-              setMobileSidebarOpen(false);
-            }}
-            className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-1.5 text-xs transition-colors ${
-              selectedCategoryFilter === 'ALL' && activeSection === 'table'
-                ? 'bg-slate-100 font-semibold text-slate-900'
-                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
-            }`}
-          >
-            <span className="truncate">Semua Kategori</span>
-            <span className="font-mono text-[11px] tabular-nums text-slate-500">
-              {emails.length}
-            </span>
-          </button>
-
-          {allCategories.map((cat) => {
-            const count = categoryCounts.get(cat) || 0;
-            const isActive = selectedCategoryFilter === cat && activeSection === 'table';
-            const hex = accentMap.get(cat) || '#64748B';
-            return (
-              <button
-                key={cat}
-                type="button"
-                onClick={() => {
-                  setSelectedCategoryFilter(cat);
-                  setActiveSection('table');
-                  setMobileSidebarOpen(false);
-                }}
-                className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-1.5 text-xs transition-colors ${
-                  isActive
-                    ? 'bg-slate-100 font-semibold text-slate-900'
-                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
-                }`}
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  <span
-                    className="h-2.5 w-1 rounded-xs shrink-0"
-                    style={{ backgroundColor: hex }}
-                    aria-hidden="true"
-                  />
-                  <span className="truncate">{cat}</span>
-                </span>
-                <span className="font-mono text-[11px] tabular-nums text-slate-500">{count}</span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Outlook connection footer */}
-      <div className="border-t border-slate-200 p-4">
-        {outlookUser ? (
-          <div className="space-y-2">
-            <div className="min-w-0">
-              <p className="text-[11px] font-medium text-emerald-700">Outlook Terhubung</p>
-              <p className="truncate text-xs font-semibold text-slate-900">
-                {outlookUser.displayName}
-              </p>
-              <p className="truncate font-mono text-[11px] text-slate-500">
-                {outlookUser.email}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleDisconnectOutlook()}
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              Putuskan Akun
-            </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={() => {
-              setActiveSection('outlook');
-              setMobileSidebarOpen(false);
-            }}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap"
-          >
-            <FolderSync className="h-3.5 w-3.5 text-sky-900" />
-            Hubungkan Outlook
-          </button>
-        )}
-      </div>
-    </div>
+  const activeDetailRecord = useMemo(
+    () => records.find((r) => r.id === activeDetailId) || null,
+    [records, activeDetailId]
   );
 
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-slate-50 text-slate-900">
-      {/* Hidden global file input for instant Outlook file import */}
+    <div
+      onDragEnter={handleRootDragEnter}
+      onDragOver={handleRootDragOver}
+      onDragLeave={handleRootDragLeave}
+      onDrop={handleRootDrop}
+      className="relative flex h-screen w-full flex-col overflow-hidden bg-slate-50 text-slate-900"
+    >
+      {/* Full-window drag-and-drop overlay when dragging emails from Outlook */}
+      {isWindowDragging && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-6 backdrop-blur-[2px]">
+          <div className="w-full max-w-xl rounded-xl border-2 border-dashed border-sky-700 bg-white px-8 py-12 text-center shadow-2xl">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-xl bg-sky-50 text-sky-900">
+              <Upload className="h-7 w-7" />
+            </div>
+            <p className="mt-4 text-lg font-bold text-slate-900">
+              Lepaskan Email Outlook di Sini
+            </p>
+            <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
+              Mendukung seret banyak email sekaligus (<span className="font-mono">.msg</span>,{' '}
+              <span className="font-mono">.eml</span>, <span className="font-mono">.csv</span>,{' '}
+              <span className="font-mono">.mbox</span>) atau satu folder berisi email HOC dari Microsoft Outlook.
+            </p>
+          </div>
+        </div>
+      )}
+
       <input
-        ref={globalFileInputRef}
+        ref={fileInputRef}
         type="file"
         multiple
-        accept=".eml,.csv,.mbox,.txt"
+        accept=".msg,.eml,.csv,.mbox,.txt"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
             void handleImportFiles(e.target.files);
@@ -660,200 +541,233 @@ export default function App() {
         className="hidden"
       />
 
-      {/* Desktop fixed 256px sidebar */}
-      <aside className="hidden w-64 shrink-0 border-r border-slate-200 lg:block">
-        {sidebarContent}
-      </aside>
+      {/* Clean 3-Zone Top Bar */}
+      <header className="flex h-14 shrink-0 items-center justify-between gap-8 border-b border-slate-200 bg-white px-6">
+        <button
+          type="button"
+          onClick={() => setActiveTab('register')}
+          className="flex items-center gap-2.5 text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+        >
+          <svg viewBox="0 0 24 24" className="h-6 w-6 shrink-0" aria-hidden="true">
+            <path d="M12 2L22 20H2L12 2Z" fill="#B45309" />
+            <rect x="11" y="8.5" width="2" height="5.5" rx="0.5" fill="#FFFFFF" />
+            <rect x="11" y="15.5" width="2" height="2" rx="0.5" fill="#FFFFFF" />
+          </svg>
+          <span>Rekap HOC Outlook</span>
+        </button>
 
-      {/* Mobile slide-over sidebar */}
-      {mobileSidebarOpen && (
-        <div className="fixed inset-0 z-50 flex lg:hidden">
-          <div
-            className="fixed inset-0 bg-slate-900/35"
-            onClick={() => setMobileSidebarOpen(false)}
-            aria-hidden="true"
-          />
-          <aside className="relative z-10 w-64 max-w-[82vw] border-r border-slate-200 bg-white">
-            {sidebarContent}
-          </aside>
+        <nav className="flex items-center gap-6 text-xs font-medium" aria-label="Navigasi utama">
+          <button
+            type="button"
+            onClick={() => setActiveTab('register')}
+            className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'register'
+                ? 'border-sky-900 font-semibold text-slate-900'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Tabel Rekap HOC
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('summary')}
+            className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'summary'
+                ? 'border-sky-900 font-semibold text-slate-900'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Ringkasan Risiko
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('sources')}
+            className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+              activeTab === 'sources'
+                ? 'border-sky-900 font-semibold text-slate-900'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Sumber Email Outlook
+          </button>
+        </nav>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="hidden sm:inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            Impor .msg / .eml
+          </button>
+          <button
+            type="button"
+            onClick={() => setExportModalOpen(true)}
+            disabled={records.length === 0}
+            className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            Ekspor Excel (.xlsx)
+          </button>
+        </div>
+      </header>
+
+      {/* Live batch import progress bar */}
+      {importProgress && (
+        <div className="flex items-center justify-between gap-4 border-b border-sky-200 bg-sky-50 px-6 py-2 text-xs font-medium text-sky-950">
+          <span className="font-mono tabular-nums">
+            Mengekstrak email Outlook: {importProgress.processed} / {importProgress.total} file...
+          </span>
+          <div className="h-1.5 w-48 overflow-hidden rounded-full bg-sky-200">
+            <div
+              className="h-full bg-sky-800 transition-all duration-150"
+              style={{
+                width: `${Math.round((importProgress.processed / Math.max(importProgress.total, 1)) * 100)}%`,
+              }}
+            />
+          </div>
         </div>
       )}
 
-      {/* Main workspace column */}
-      <div className="flex flex-1 flex-col min-w-0 overflow-hidden">
-        {/* Top bar: Breadcrumb on left, 2 clean actions on right */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 sm:px-6">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileSidebarOpen(true)}
-              className="rounded-md p-2 text-slate-600 hover:bg-slate-100 lg:hidden"
-              aria-label="Buka menu navigasi"
-            >
-              <Menu className="h-4 w-4" />
-            </button>
-
-            <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm min-w-0">
-              <span className="font-semibold text-slate-500 whitespace-nowrap hidden sm:inline">
-                RekapMail
-              </span>
-              <span className="text-slate-300 hidden sm:inline" aria-hidden="true">
-                /
-              </span>
-              <h1 className="font-semibold text-slate-900 truncate">
-                {SECTION_LABELS[activeSection]}
-              </h1>
-              {activeSection === 'table' && selectedCategoryFilter !== 'ALL' && (
-                <>
-                  <span className="text-slate-300" aria-hidden="true">
-                    /
-                  </span>
-                  <span className="text-slate-600 truncate">{selectedCategoryFilter}</span>
-                </>
-              )}
-            </nav>
-          </div>
-
-          <div className="flex items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => globalFileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Impor File</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setExportModalOpen(true)}
-              disabled={emails.length === 0}
-              className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
-            >
-              <FileSpreadsheet className="h-3.5 w-3.5" />
-              Ekspor Excel (.xlsx)
-            </button>
-          </div>
-        </header>
-
-        {/* Quiet inline notification banner */}
-        {toastMessage && (
-          <div
-            role="status"
-            className={`flex items-center justify-between gap-4 border-b px-6 py-2 text-xs font-medium ${
-              toastMessage.type === 'error'
-                ? 'border-red-200 bg-red-50 text-red-800'
+      {/* Inline status notice */}
+      {toast && (
+        <div
+          role="status"
+          className={`flex items-center justify-between gap-4 border-b px-6 py-2 text-xs font-medium ${
+            toast.type === 'error'
+              ? 'border-red-200 bg-red-50 text-red-800'
+              : toast.type === 'warning'
+                ? 'border-amber-200 bg-amber-50 text-amber-900'
                 : 'border-emerald-200 bg-emerald-50 text-emerald-800'
-            }`}
+          }`}
+        >
+          <span>{toast.text}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="text-current opacity-70 hover:opacity-100 shrink-0"
+            aria-label="Tutup pemberitahuan"
           >
-            <span>{toastMessage.text}</span>
-            <button
-              type="button"
-              onClick={() => setToastMessage(null)}
-              className="text-current opacity-70 hover:opacity-100"
-              aria-label="Tutup pemberitahuan"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
-        {/* Active workspace viewport */}
-        {activeSection === 'table' && (
-          <EmailRecapTable
-            emails={filteredEmails}
-            allEmailsCount={emails.length}
-            rules={rules}
-            categories={allCategories}
-            selectedCategoryFilter={selectedCategoryFilter}
-            searchQuery={searchQuery}
-            dateFrom={dateFrom}
-            dateTo={dateTo}
-            onlyUnread={onlyUnread}
-            onlyWithAttachments={onlyWithAttachments}
-            sortOrder={sortOrder}
-            groupByCategory={groupByCategory}
-            isLoading={isSyncing}
-            selectedIds={selectedIds}
-            onSearchChange={setSearchQuery}
-            onDateFromChange={setDateFrom}
-            onDateToChange={setDateTo}
-            onQuickDateRange={handleQuickDateRange}
-            onToggleOnlyUnread={() => setOnlyUnread((v) => !v)}
-            onToggleOnlyWithAttachments={() => setOnlyWithAttachments((v) => !v)}
-            onSortOrderChange={setSortOrder}
-            onGroupByCategoryChange={setGroupByCategory}
-            onResetFilters={handleResetFilters}
-            onToggleSelectRow={handleToggleSelectRow}
-            onToggleSelectAllVisible={handleToggleSelectAllVisible}
-            onBulkUpdateCategory={handleBulkUpdateCategory}
-            onBulkDeleteSelected={handleBulkDeleteSelected}
-            onUpdateRowCategory={handleUpdateRowCategory}
-            onUpdateRowNotes={handleUpdateRowNotes}
-            onOpenDetail={(email) => setActiveDetailEmailId(email.id)}
-            onOpenExportModal={() => setExportModalOpen(true)}
-            onTriggerFileImport={() => globalFileInputRef.current?.click()}
-            onOpenConnectView={() => setActiveSection('outlook')}
-          />
-        )}
+      {/* Active View */}
+      {activeTab === 'register' && (
+        <HocTableView
+          records={filteredRecords}
+          totalCount={records.length}
+          senderRules={senderRules}
+          senderCategories={senderCategories}
+          searchQuery={searchQuery}
+          senderCategoryFilter={senderCategoryFilter}
+          hazardTypeFilter={hazardTypeFilter}
+          riskFilter={riskFilter}
+          statusFilter={statusFilter}
+          dateFrom={dateFrom}
+          dateTo={dateTo}
+          sortOrder={sortOrder}
+          groupBySenderCategory={groupBySenderCategory}
+          isLoading={isSyncing}
+          selectedIds={selectedIds}
+          onSearchChange={setSearchQuery}
+          onSenderCategoryFilterChange={setSenderCategoryFilter}
+          onHazardTypeFilterChange={setHazardTypeFilter}
+          onRiskFilterChange={setRiskFilter}
+          onStatusFilterChange={setStatusFilter}
+          onDateFromChange={setDateFrom}
+          onDateToChange={setDateTo}
+          onSortOrderChange={setSortOrder}
+          onGroupBySenderCategoryChange={setGroupBySenderCategory}
+          onResetFilters={handleResetFilters}
+          onToggleSelectRow={handleToggleSelectRow}
+          onToggleSelectAllVisible={handleToggleSelectAllVisible}
+          onBulkUpdateStatus={handleBulkUpdateStatus}
+          onBulkUpdateSenderCategory={handleBulkUpdateSenderCategory}
+          onBulkDeleteSelected={handleBulkDeleteSelected}
+          onUpdateRecord={handleUpdateRecord}
+          onOpenDetail={(rec) => setActiveDetailId(rec.id)}
+          onOpenExportModal={() => setExportModalOpen(true)}
+          onTriggerFileImport={() => fileInputRef.current?.click()}
+          onOpenSourcesTab={() => setActiveTab('sources')}
+        />
+      )}
 
-        {activeSection === 'summary' && (
-          <CategorySummaryView
-            emails={emails}
-            rules={rules}
-            onSelectCategoryFilter={(cat) => {
-              setSelectedCategoryFilter(cat);
-              setActiveSection('table');
-            }}
-            onOpenConnect={() => setActiveSection('outlook')}
-          />
-        )}
+      {activeTab === 'summary' && (
+        <HocSummaryView
+          records={records}
+          senderRules={senderRules}
+          onFilterBySenderCategory={(cat) => {
+            setSenderCategoryFilter(cat);
+            setActiveTab('register');
+          }}
+          onOpenSources={() => setActiveTab('sources')}
+        />
+      )}
 
-        {activeSection === 'rules' && (
-          <CategoryRulesView
-            rules={rules}
-            emailCount={emails.length}
-            onAddRule={handleAddRule}
-            onUpdateRule={handleUpdateRule}
-            onDeleteRule={handleDeleteRule}
-            onResetDefaults={handleResetDefaultRules}
-            onReapplyAll={handleReapplyRules}
-          />
-        )}
+      {activeTab === 'sources' && (
+        <HocSourcesView
+          configStatus={configStatus}
+          outlookUser={outlookUser}
+          isSyncing={isSyncing}
+          syncError={syncError}
+          syncNotice={syncNotice}
+          onlyHocEmails={onlyHocEmails}
+          hocKeywords={hocKeywords}
+          senderRules={senderRules}
+          onToggleOnlyHocEmails={setOnlyHocEmails}
+          onUpdateHocKeywords={(kws) => {
+            setHocKeywords(kws);
+            showToast('Kata kunci deteksi email HOC disimpan.', 'info');
+          }}
+          onAddSenderRule={(rule) => {
+            setSenderRules((prev) => [{ ...rule, id: `dept-${Date.now()}` }, ...prev]);
+            showToast(`Kategori pengirim "${rule.category}" ditambahkan.`, 'info');
+          }}
+          onDeleteSenderRule={(id) => {
+            setSenderRules((prev) => prev.filter((r) => r.id !== id));
+          }}
+          onConnectOutlook={() => void handleConnectOutlook()}
+          onDisconnectOutlook={() => void handleDisconnectOutlook()}
+          onSyncOutlook={(params) => {
+            if (sessionToken) void syncOutlookHoc(sessionToken, params);
+          }}
+          onImportFiles={(files) => void handleImportFiles(files)}
+          onDropDataTransfer={(dt) => void handleDataTransferDrop(dt)}
+          onParsePastedText={handleParsePastedText}
+        />
+      )}
 
-        {activeSection === 'outlook' && (
-          <OutlookConnectView
-            configStatus={configStatus}
-            outlookUser={outlookUser}
-            isSyncing={isSyncing}
-            syncError={syncError}
-            syncNotice={syncNotice}
-            onConnectOutlook={() => void handleConnectOutlook()}
-            onDisconnectOutlook={() => void handleDisconnectOutlook()}
-            onSyncOutlook={(params) => {
-              if (sessionToken) {
-                void syncOutlookMessages(sessionToken, params);
-              }
-            }}
-            onImportFiles={(files) => void handleImportFiles(files)}
-          />
-        )}
-      </div>
+      {/* Subtle persistent drop-ready footer when table has data */}
+      {activeTab === 'register' && records.length > 0 && (
+        <div className="flex shrink-0 items-center justify-between gap-4 border-t border-slate-200 bg-slate-50 px-6 py-2 text-xs text-slate-600">
+          <span>
+            Seret beberapa email (<span className="font-mono">.msg</span> /{' '}
+            <span className="font-mono">.eml</span>) atau folder langsung dari Outlook ke mana saja di layar ini untuk menambah baris HOC.
+          </span>
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="font-semibold text-sky-900 hover:text-sky-950 whitespace-nowrap"
+          >
+            + Tambah Email (.msg / .eml)
+          </button>
+        </div>
+      )}
 
-      {/* Email detail slide-over drawer */}
-      <EmailDetailDrawer
-        email={activeDetailEmail}
-        categories={allCategories}
-        onClose={() => setActiveDetailEmailId(null)}
-        onUpdateCategory={handleUpdateRowCategory}
-        onUpdateNotes={handleUpdateRowNotes}
+      <HocDetailDrawer
+        record={activeDetailRecord}
+        senderCategories={senderCategories}
+        onClose={() => setActiveDetailId(null)}
+        onUpdateRecord={handleUpdateRecord}
       />
 
-      {/* Multi-sheet Excel export modal */}
-      <ExportExcelModal
+      <HocExportModal
         open={exportModalOpen}
-        allEmails={emails}
-        filteredEmails={filteredEmails}
+        allRecords={records}
+        filteredRecords={filteredRecords}
         selectedIds={selectedIds}
         onClose={() => setExportModalOpen(false)}
       />
