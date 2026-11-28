@@ -1,0 +1,6 @@
+{
+  "name": "RekapMail — Rekap Email Outlook ke Excel",
+  "description": "Aplikasi otomatis untuk merangkum semua email Microsoft Outlook ke dalam satu tabel Excel rapi berdasarkan kategori pengirim dan tanggal masuk.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
